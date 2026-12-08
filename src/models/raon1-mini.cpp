@@ -42,6 +42,16 @@ void llama_model_raon1_mini::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ACTIVATION_SITU_BETA,          hparams.situ_beta);
     ml.get_key(LLM_KV_ACTIVATION_SITU_LINEAR_BETA,   hparams.situ_linear_beta);
 
+    std::vector<uint32_t> effort_layers;
+    if (ml.get_arr(LLM_KV_REASONING_EFFORT_LAYERS, effort_layers, false)) {
+        for (uint32_t il : effort_layers) {
+            if (il < hparams.n_layer_dense_lead || il >= hparams.n_layer()) {
+                throw std::runtime_error(format("invalid Raon-1 hyperparameters: reasoning_effort layer %u is not a MoE layer", il));
+            }
+            effort_layer[il] = true;
+        }
+    }
+
     // The Raon router normalizes selected scores by sum(scores) + 1e-20.
     hparams.expert_weights_norm_eps = 1e-20f;
 
@@ -159,6 +169,9 @@ void llama_model_raon1_mini::load_arch_tensors(llama_model_loader &) {
                 layer.ffn_gate_shexp = create_tensor(tn(LLM_TENSOR_FFN_GATE_SHEXP, "weight", i), {n_embd, n_ff_shexp}, 0);
                 layer.ffn_down_shexp = create_tensor(tn(LLM_TENSOR_FFN_DOWN_SHEXP, "weight", i), {n_ff_shexp, n_embd}, 0);
                 layer.ffn_up_shexp   = create_tensor(tn(LLM_TENSOR_FFN_UP_SHEXP,   "weight", i), {n_embd, n_ff_shexp}, 0);
+            }
+            if (effort_layer[i]) {
+                layer.ffn_effort_steer = create_tensor(tn(LLM_TENSOR_FFN_EFFORT_STEER, "weight", i), {n_embd}, 0);
             }
         }
     }
