@@ -4,6 +4,9 @@
 
 #include "llama-memory-recurrent.h"
 
+#include <algorithm>
+#include <cmath>
+
 void llama_model_raon1_mini::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
     ml.get_key(LLM_KV_ATTENTION_KEY_LENGTH_MLA,    hparams.n_embd_head_k_mla_impl);
@@ -41,6 +44,44 @@ void llama_model_raon1_mini::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_HYPER_CONNECTION_MAGNITUDE,    hparams.hc_magnitude);
     ml.get_key(LLM_KV_ACTIVATION_SITU_BETA,          hparams.situ_beta);
     ml.get_key(LLM_KV_ACTIVATION_SITU_LINEAR_BETA,   hparams.situ_linear_beta);
+
+    std::vector<float> effort_alpha;
+    std::vector<uint32_t> effort_layers;
+    if (ml.get_arr(LLM_KV_REASONING_EFFORT_ALPHA, effort_alpha, false)) {
+        // without names the alphas are for low, medium and high
+        std::vector<std::string> effort_names;
+        if (!ml.get_arr(LLM_KV_REASONING_EFFORT_NAMES, effort_names, false)) {
+            effort_names = { "low", "medium", "high" };
+        }
+        ml.get_arr(LLM_KV_REASONING_EFFORT_LAYERS, effort_layers, true);
+        if (effort_alpha.empty() || effort_names.size() != effort_alpha.size() || effort_layers.empty()) {
+            throw std::runtime_error(format("invalid Raon-1 hyperparameters: reasoning_effort needs named alphas and the steered layers"));
+        }
+        for (size_t i = 0; i < effort_alpha.size(); ++i) {
+            if (!std::isfinite(effort_alpha[i]) || effort_alpha[i] < 0.0f) {
+                throw std::runtime_error(format("invalid Raon-1 hyperparameters: reasoning_effort alpha %g", effort_alpha[i]));
+            }
+            if (effort_names[i].empty() ||
+                effort_names[i].find('\0') != std::string::npos ||
+                std::find(effort_names.begin(), effort_names.begin() + i, effort_names[i]) != effort_names.begin() + i) {
+                throw std::runtime_error(format("invalid Raon-1 hyperparameters: reasoning_effort name '%s'", effort_names[i].c_str()));
+            }
+        }
+        std::string effort_default;
+        if (ml.get_key(LLM_KV_REASONING_EFFORT_DEFAULT, effort_default, false)) {
+            const auto it = std::find(effort_names.begin(), effort_names.end(), effort_default);
+            if (it == effort_names.end()) {
+                throw std::runtime_error(format("invalid Raon-1 hyperparameters: reasoning_effort default '%s' is not an effort", effort_default.c_str()));
+            }
+            default_effort_alpha = effort_alpha[it - effort_names.begin()];
+        }
+        for (uint32_t il : effort_layers) {
+            if (il < hparams.n_layer_dense_lead || il >= hparams.n_layer()) {
+                throw std::runtime_error(format("invalid Raon-1 hyperparameters: reasoning_effort layer %u is not a MoE layer", il));
+            }
+            effort_layer[il] = true;
+        }
+    }
 
     // The Raon router normalizes selected scores by sum(scores) + 1e-20.
     hparams.expert_weights_norm_eps = 1e-20f;
@@ -160,12 +201,15 @@ void llama_model_raon1_mini::load_arch_tensors(llama_model_loader &) {
                 layer.ffn_down_shexp = create_tensor(tn(LLM_TENSOR_FFN_DOWN_SHEXP, "weight", i), {n_ff_shexp, n_embd}, 0);
                 layer.ffn_up_shexp   = create_tensor(tn(LLM_TENSOR_FFN_UP_SHEXP,   "weight", i), {n_embd, n_ff_shexp}, 0);
             }
+            if (effort_layer[i]) {
+                layer.ffn_effort_steer = create_tensor(tn(LLM_TENSOR_FFN_EFFORT_STEER, "weight", i), {n_embd}, 0);
+            }
         }
     }
 }
 
 std::unique_ptr<llm_graph_context> llama_model_raon1_mini::build_arch_graph(const llm_graph_params & params) const {
-    return std::make_unique<graph>(params);
+    return std::make_unique<graph>(params, default_effort_alpha);
 }
 
 // decay gate from x = f_b(f_a(cur)) + dt_bias; ssm_a holds -exp(A_log)
@@ -397,7 +441,7 @@ ggml_tensor * llama_model_raon1_mini::graph::build_situ_ffn(
     return cur;
 }
 
-llama_model_raon1_mini::graph::graph(const llm_graph_params & params) : llm_build_delta_net_base(params) {
+llama_model_raon1_mini::graph::graph(const llm_graph_params & params, float default_effort_alpha) : llm_build_delta_net_base(params) {
     const int64_t hc = hparams.dsv4_hc_mult;
     const int64_t nm = hc - 1;
     helmert = nullptr;
@@ -461,6 +505,14 @@ llama_model_raon1_mini::graph::graph(const llm_graph_params & params) : llm_buil
                 moe = ggml_add(ctx0, moe, shared);
             }
             cur = moe;
+            if (layer.ffn_effort_steer && default_effort_alpha != 0.0f) {
+                // Apply the GGUF's default steering after the routed and shared experts.
+                ggml_tensor * steer = layer.ffn_effort_steer;
+                if (steer->type != GGML_TYPE_F32) {
+                    steer = ggml_cast(ctx0, steer, GGML_TYPE_F32);
+                }
+                cur = ggml_add(ctx0, moe, ggml_scale(ctx0, steer, default_effort_alpha));
+            }
         }
         inp = build_hc_post(inp, cur, post, comb, il);
         inp = build_cvec(inp, il);

@@ -3438,8 +3438,11 @@ struct llama_model_raon1_mini : public llama_model_base {
     uint32_t graph_nodes_per_tensor() const override { return 64; }
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
 
+    float default_effort_alpha = 0.0f;
+    std::array<bool, LLAMA_MAX_LAYERS> effort_layer = {};
+
     struct graph : public llm_build_delta_net_base {
-        graph(const llm_graph_params & params);
+        graph(const llm_graph_params & params, float default_effort_alpha);
 
         ggml_tensor * helmert    = nullptr;
         ggml_tensor * identity   = nullptr;
